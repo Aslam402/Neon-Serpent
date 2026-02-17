@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Particle Snake</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Segoe UI', sans-serif; }
+        canvas { display: block; }
+        #ui {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: rgba(255, 255, 255, 0.8);
+            pointer-events: none;
+            user-select: none;
+        }
+        h1 { margin: 0; font-size: 2rem; letter-spacing: 2px; text-transform: uppercase; text-shadow: 0 0 10px #00ffff; }
+        p { margin: 5px 0 0 0; font-size: 1rem; color: #aaa; }
+        #score-board { font-size: 1.5rem; color: #fff; font-weight: bold; margin-top: 10px; }
+        .shape-tag { color: #ff0055; font-weight: bold; }
+    </style>
+    <!-- Import Three.js -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="ui">
+        <h1>NEON SERPENT</h1>
+        <p>Move Mouse to Guide • Click to Boost</p>
+        <div id="score-board">Score: 0</div>
+        <p>Current Formation: <span id="shape-name" class="shape-tag">Nebula</span></p>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+
+        // --- CONFIG ---
+        const PARTICLE_COUNT = 8000;
+        const SNAKE_SPEED_BASE = 0.3;
+        const SNAKE_SPEED_BOOST = 0.8;
+        const SEGMENT_DISTANCE = 0.5;
+        
+        // --- GLOBALS ---
+        let scene, camera, renderer, composer;
+        let particles, geometry, materials;
+        let snakeHead;
+        let snakeBody = [];
+        let food;
+        let mouse = new THREE.Vector2();
+        let targetPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+        let raycaster = new THREE.Raycaster();
+        let isBoosting = false;
+        let score = 0;
+        
+        // Shapes
+        const SHAPES = ['Sphere', 'Heart', 'Saturn', 'Helix', 'Torus', 'Cube'];
+        let currentShapeIdx = 0;
+        let positionsOriginal = new Float32Array(PARTICLE_COUNT * 3); // The target shape
+        let positionsCurrent = new Float32Array(PARTICLE_COUNT * 3);  // Where they are now
+        
+        // Explosion logic
+        let explosionTime = 0;
+        let isExploding = false;
+
+        init();
+        animate();
+
+        function init() {
+            // Scene Setup
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x050505, 0.02);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.z = 30;
+
+            renderer = new THREE.WebGLRenderer({ antialias: false }); // Antialias off for post-processing performace
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            document.body.appendChild(renderer.domElement);
+
+            // Post Processing (Bloom)
+            const renderScene = new RenderPass(scene, camera);
+            const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            bloomPass.threshold = 0;
+            bloomPass.strength = 1.2; // Glow intensity
+            bloomPass.radius = 0.5;
+
+            composer = new EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            // --- OBJECTS ---
+            createParticles();
+            createSnake();
+            createFood();
+            
+            // Initial Shape
+            calculateTargetShape(SHAPES[0]);
+
+            // Events
+            window.addEventListener('resize', onWindowResize);
+            document.addEventListener('mousemove', onMouseMove);
+            document.addEventListener('mousedown', () => isBoosting = true);
+            document.addEventListener('mouseup', () => isBoosting = false);
+        }
+
+        // --- PARTICLE SYSTEM ---
+        function createParticles() {
+            geometry = new THREE.BufferGeometry();
+            const colors = new Float32Array(PARTICLE_COUNT * 3);
+
+            for (let i = 0; i < PARTICLE_COUNT * 3; i++) {
+                positionsCurrent[i] = (Math.random() - 0.5) * 100; // Start messy
+                colors[i] = 1.0; 
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positionsCurrent, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+            // Create a soft circle texture
+            const canvas = document.createElement('canvas');
+            canvas.width = 32; canvas.height = 32;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
+            grad.addColorStop(0, 'rgba(255,255,255,1)');
+            grad.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0,0,32,32);
+            const tex = new THREE.Texture(canvas);
+            tex.needsUpdate = true;
+
+            const material = new THREE.PointsMaterial({
+                size: 0.4,
+                map: tex,
+                vertexColors: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                transparent: true
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+        }
+
+        // --- MATHEMATICAL SHAPES ---
+        function calculateTargetShape(type) {
+            document.getElementById('shape-name').innerText = type;
+            const pos = [];
+            const scale = 12;
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                let x, y, z;
+                
+                if (type === 'Sphere') {
+                    const phi = Math.acos(-1 + (2 * i) / PARTICLE_COUNT);
+                    const theta = Math.sqrt(PARTICLE_COUNT * Math.PI) * phi;
+                    x = scale * Math.cos(theta) * Math.sin(phi);
+                    y = scale * Math.sin(theta) * Math.sin(phi);
+                    z = scale * Math.cos(phi);
+                } 
+                else if (type === 'Heart') {
+                    // Parametric 3D Heart
+                    const t = Math.random() * Math.PI * 2;
+                    const phi = Math.random() * Math.PI;
+                    x = 16 * Math.pow(Math.sin(t), 3);
+                    y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+                    z = (Math.random()-0.5) * 5;
+                    x *= 0.8; y *= 0.8; // Scale adjustment
+                } 
+                else if (type === 'Saturn') {
+                    if (i < PARTICLE_COUNT * 0.3) {
+                        // Planet
+                        const r = scale * 0.6;
+                        const theta = Math.random() * Math.PI * 2;
+                        const phi = Math.acos((Math.random() * 2) - 1);
+                        x = r * Math.sin(phi) * Math.cos(theta);
+                        y = r * Math.sin(phi) * Math.sin(theta);
+                        z = r * Math.cos(phi);
+                    } else {
+                        // Rings
+                        const r = scale * (1.2 + Math.random());
+                        const theta = Math.random() * Math.PI * 2;
+                        x = r * Math.cos(theta);
+                        z = r * Math.sin(theta);
+                        y = (Math.random() - 0.5);
+                    }
+                } 
+                else if (type === 'Helix') {
+                    const t = i * 0.1;
+                    x = (scale/2) * Math.cos(t * 0.1);
+                    y = (i * 0.05) - (PARTICLE_COUNT * 0.05 / 2);
+                    z = (scale/2) * Math.sin(t * 0.1);
+                }
+                else if (type === 'Torus') {
+                    const u = Math.random() * Math.PI * 2;
+                    const v = Math.random() * Math.PI * 2;
+                    const R = 10; const r = 3;
+                    x = (R + r * Math.cos(v)) * Math.cos(u);
+                    y = (R + r * Math.cos(v)) * Math.sin(u);
+                    z = r * Math.sin(v);
+                }
+                else { // Cube
+                    x = (Math.random() - 0.5) * 20;
+                    y = (Math.random() - 0.5) * 20;
+                    z = (Math.random() - 0.5) * 20;
+                }
+
+                positionsOriginal[i * 3] = x;
+                positionsOriginal[i * 3 + 1] = y;
+                positionsOriginal[i * 3 + 2] = z;
+            }
+        }
+
+        // --- SNAKE LOGIC ---
+        function createSnake() {
+            // Head
+            const headGeo = new THREE.SphereGeometry(0.6, 16, 16);
+            const headMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+            snakeHead = new THREE.Mesh(headGeo, headMat);
+            scene.add(snakeHead);
+
+            // Initial body segments
+            for(let i=0; i<5; i++) {
+                addBodySegment();
+            }
+        }
+
+        function addBodySegment() {
+            const geo = new THREE.SphereGeometry(0.4, 8, 8);
+            const mat = new THREE.MeshBasicMaterial({ color: 0x00ffff });
+            const segment = new THREE.Mesh(geo, mat);
+            
+            // Position behind the last part
+            const target = snakeBody.length > 0 ? snakeBody[snakeBody.length-1] : snakeHead;
+            segment.position.copy(target.position);
+            
+            snakeBody.push(segment);
+            scene.add(segment);
+        }
+
+        function createFood() {
+            const geo = new THREE.OctahedronGeometry(0.8);
+            const mat = new THREE.MeshBasicMaterial({ color: 0xff0055, wireframe: true });
+            food = new THREE.Mesh(geo, mat);
+            resetFood();
+            scene.add(food);
+        }
+
+        function resetFood() {
+            // Place food somewhere in the gameplay plane (z=0 approx)
+            food.position.x = (Math.random() - 0.5) * 40;
+            food.position.y = (Math.random() - 0.5) * 25;
+            food.position.z = 0;
+            
+            // Random color
+            food.material.color.setHSL(Math.random(), 1, 0.5);
+        }
+
+        // --- GAME LOOP ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const time = Date.now() * 0.001;
+            
+            // 1. Particle Logic (Morphing)
+            const posAttr = particles.geometry.attributes.position;
+            const colAttr = particles.geometry.attributes.color;
+            const positions = posAttr.array;
+
+            // Rotate entire particle system slowly
+            particles.rotation.y = time * 0.05;
+            particles.rotation.z = time * 0.02;
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const ix = i * 3;
+                
+                // Target position based on current shape
+                let tx = positionsOriginal[ix];
+                let ty = positionsOriginal[ix+1];
+                let tz = positionsOriginal[ix+2];
+
+                // Explosion Effect: if exploding, push outward
+                if (isExploding) {
+                    const blastRadius = 40 * (1 - explosionTime); // expand then contract
+                    tx *= (1 + explosionTime * 2);
+                    ty *= (1 + explosionTime * 2);
+                    tz *= (1 + explosionTime * 2);
+                }
+
+                // Interactive: Mouse repulsion/attraction on particles
+                // We project mouse to world approx for this effect
+                const dx = positions[ix] - (mouse.x * 20); // approx mapping
+                const dy = positions[ix+1] - (mouse.y * 20);
+                const dist = Math.sqrt(dx*dx + dy*dy);
+                if (dist < 5) {
+                    tx += dx * 2;
+                    ty += dy * 2;
+                }
+
+                // Lerp current position to target
+                // Faster interpolation if exploding
+                const speed = isExploding ? 0.2 : 0.02;
+                positions[ix] += (tx - positions[ix]) * speed;
+                positions[ix+1] += (ty - positions[ix+1]) * speed;
+                positions[ix+2] += (tz - positions[ix+2]) * speed;
+
+                // Color pulse
+                if(i % 10 === 0) {
+                    // sparkle effect
+                    colAttr.array[ix] = 1; // R
+                }
+            }
+            posAttr.needsUpdate = true;
+
+            if(isExploding) {
+                explosionTime -= 0.02;
+                if(explosionTime <= 0) isExploding = false;
+            }
+
+            // 2. Snake Movement
+            // Determine target world position from mouse
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.ray.intersectPlane(targetPlane, new THREE.Vector3());
+            
+            if (intersects) {
+                // Move Head
+                const speed = isBoosting ? SNAKE_SPEED_BOOST : SNAKE_SPEED_BASE;
+                
+                // Vector from head to mouse
+                const direction = new THREE.Vector3().subVectors(intersects, snakeHead.position);
+                const dist = direction.length();
+                
+                if (dist > 0.1) {
+                    direction.normalize();
+                    snakeHead.position.addScaledVector(direction, speed);
+                    snakeHead.lookAt(intersects);
+                }
+
+                // Move Body
+                let prevPos = snakeHead.position;
+                
+                for (let i = 0; i < snakeBody.length; i++) {
+                    const segment = snakeBody[i];
+                    
+                    // Logic: Move segment towards previous part, stopping at SEGMENT_DISTANCE
+                    const vecToPrev = new THREE.Vector3().subVectors(prevPos, segment.position);
+                    const distToPrev = vecToPrev.length();
+                    
+                    if (distToPrev > SEGMENT_DISTANCE) {
+                        const moveDist = distToPrev - SEGMENT_DISTANCE;
+                        vecToPrev.normalize();
+                        segment.position.addScaledVector(vecToPrev, moveDist); // simple follow
+                        segment.lookAt(prevPos);
+                    }
+                    
+                    prevPos = segment.position;
+                    
+                    // Color cycle snake
+                    segment.material.color.setHSL((time * 0.2 + i * 0.05) % 1, 1, 0.5);
+                }
+            }
+
+            // 3. Gameplay / Collision
+            food.rotation.x += 0.02;
+            food.rotation.y += 0.03;
+            
+            // Check distance Head <-> Food
+            if (snakeHead.position.distanceTo(food.position) < 1.5) {
+                eatFood();
+            }
+
+            // Render
+            composer.render();
+        }
+
+        function eatFood() {
+            // Update Score
+            score += 10;
+            document.getElementById('score-board').innerText = `Score: ${score}`;
+
+            // Grow
+            addBodySegment();
+            addBodySegment(); // Grow by 2
+
+            // Reset Food
+            resetFood();
+
+            // Trigger Explosion
+            isExploding = true;
+            explosionTime = 1.0; // 1 second decay
+
+            // Change Shape
+            currentShapeIdx = (currentShapeIdx + 1) % SHAPES.length;
+            calculateTargetShape(SHAPES[currentShapeIdx]);
+
+            // Change Particle Colors Global
+            const hue = Math.random();
+            const colors = particles.geometry.attributes.color;
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                const c = new THREE.Color().setHSL((hue + i*0.0001)%1, 1, 0.6);
+                colors.setXYZ(i, c.r, c.g, c.b);
+            }
+            colors.needsUpdate = true;
+        }
+
+        // --- INPUT HANDLING ---
+        function onMouseMove(event) {
+            // Normalized Device Coordinates (-1 to +1)
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+    </script>
+</body>
+</html>
